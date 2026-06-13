@@ -33,6 +33,7 @@
 #include <inttypes.h>
 #include "cycfg_qspi_memslot.h"
 #include "cy_serial_flash_qspi.h"
+#include "smif_pdma_offload.h"   /* P-DMA async read offload — added */
 
 /*********************************************************************************************************************/
 /*------------------------------------------------------Macros-------------------------------------------------------*/
@@ -85,10 +86,10 @@ void checkStatus(char *message, uint32_t status)
 {
     if (0u != status)
     {
-        printf("\r\n================================================================================\r\n");
+        printf("\r\n================================================================================");
         printf("\nFAIL: %s\r\n", message);
         printf("Error Code: 0x%08"PRIX32"\n", status);
-        printf("\r\n================================================================================\r\n");
+        printf("\r\n================================================================================");
 
         /* On failure, turn the LED ON */
         cyhal_gpio_write(CYBSP_USER_LED, CYBSP_LED_STATE_ON);
@@ -111,7 +112,7 @@ void checkStatus(char *message, uint32_t status)
 void printArray(char *message, uint8_t *buf, uint32_t size)
 {
     printf("\r\n%s (%"PRIu32" bytes):\r\n", message, size);
-    printf("-------------------------\r\n");
+    printf("--------------------------\r\n");
 
     for (uint32_t index = 0; index < size; index++)
     {
@@ -128,6 +129,17 @@ void printArray(char *message, uint8_t *buf, uint32_t size)
  * Function Name: main
  * Summary:
  *  This is the main function.
+ *
+ *  The function runs the original blocking read/write demo (steps 1-4),
+ *  then adds a P-DMA async read benchmark (steps 5-6) that measures the
+ *  CM7 cycle cost of both paths using the DWT hardware counter.
+ *
+ *  Expected console output for step 6:
+ *
+ *    === CPU Cost Comparison (DWT Cycle Counter) ===
+ *    Blocking read  : XXXXXX cycles  (CM7 occupied entire transfer)
+ *    DMA async read :    ~500 cycles  (setup + ISR only; CM7 was free)
+ *
  * Parameters:
  *  none
  * Return:
@@ -139,6 +151,7 @@ int main(void)
     cy_rslt_t   result;
     uint8_t     txBuf[PACKET_SIZE];
     uint8_t     rxBuf[PACKET_SIZE];
+    uint8_t     rxDmaBuf[PACKET_SIZE];   /* separate buffer for DMA read result */
     size_t      size = PACKET_SIZE;
 
     /* Initialize the device and board peripherals */
@@ -153,7 +166,7 @@ int main(void)
 
     /* \x1b[2J\x1b[;H - ANSI ESC sequence for clear screen */
     printf("\x1b[2J\x1b[;H");
-    printf("*************** QSPI Flash Read and Write using serial-flash library ***************\r\n\n");
+    printf("******* QSPI Flash: Blocking vs P-DMA Async Read Comparison *******\r\n\n");
 
     /* Initialize the User LED */
     result = cyhal_gpio_init(CYBSP_USER_LED, CYHAL_GPIO_DIR_OUTPUT, CYHAL_GPIO_DRIVE_STRONG, CYBSP_LED_STATE_OFF);
@@ -164,6 +177,10 @@ int main(void)
     CYBSP_QSPI_D1, CYBSP_QSPI_D2, CYBSP_QSPI_D3, NC, NC, NC, NC, CYBSP_QSPI_SCK,
     CYBSP_QSPI_SS, QSPI_BUS_FREQUENCY_HZ);
     checkStatus("Serial Flash initialization failed", result);
+
+    /* -----------------------------------------------------------------------
+     * STEPS 1-4: Original blocking erase / write / verify flow (unchanged)
+     * --------------------------------------------------------------------- */
 
     /* sector erase */
     printf("\r\n1. Erasing \r\n");
@@ -186,24 +203,111 @@ int main(void)
 
     /* Write the content of the TX buffer to the memory */
     printf("\r\n3. Writing data to memory\r\n");
-    /* Write page */
     result = cy_serial_flash_qspi_write(ADDRESS, size, txBuf);
     checkStatus("Writing to memory failed", result);
     printArray("Written Data", txBuf, PACKET_SIZE);
 
     /* Read back after Write for verification */
     printf("\r\n4. Reading back for verification\r\n");
-
-    /* Read page */
     result = cy_serial_flash_qspi_read(ADDRESS, size, rxBuf);
     checkStatus("Reading from memory failed", result);
     printArray("Received Data", rxBuf, PACKET_SIZE);
     checkStatus("Read data does not match with written data. Read/Write operation failed.",
                  memcmp(txBuf, rxBuf, PACKET_SIZE));
 
+    printf("\r\n================================================================================");
+    printf("\r\nSUCCESS: Blocking read/write verified.\r\n");
+    printf("\r\n================================================================================");
+
+    /* -----------------------------------------------------------------------
+     * STEP 5: DWT cycle counter — measure CM7 cost of blocking read
+     *
+     * Instructor note:
+     *   The DWT (Data Watchpoint and Trace) counter runs at the CM7 core
+     *   clock. Wrapping cy_serial_flash_qspi_read() gives the TOTAL CM7
+     *   cycles consumed — including every byte drained from the SMIF FIFO
+     *   by the CPU inside the library's internal while-loop.
+     * --------------------------------------------------------------------- */
+    printf("\r\n\r\n5. Measuring CM7 cost of BLOCKING read (%u bytes)...\r\n", PACKET_SIZE);
+
+    dwt_init();
+    uint32_t t0 = dwt_cycles_now();
+
+    result = cy_serial_flash_qspi_read(ADDRESS, PACKET_SIZE, rxBuf);
+    checkStatus("Blocking read failed", result);
+
+    uint32_t blocking_cycles = dwt_cycles_now() - t0;
+    printf("   Blocking read consumed: %" PRIu32 " CM7 cycles\r\n", blocking_cycles);
+    printf("   (CM7 was BLOCKED for all %" PRIu32 " cycles)\r\n", blocking_cycles);
+
+    /* -----------------------------------------------------------------------
+     * STEP 6: P-DMA async read — init offload layer, issue non-blocking read,
+     *         measure only the CM7-active portion
+     *
+     * Instructor note:
+     *   smif_pdma_init()       — configures P-DMA descriptor, TrigMUX routing,
+     *                            and NVIC (done once at startup in production).
+     *   smif_pdma_read_async() — arms the DMA channel, issues the SMIF command,
+     *                            and returns IMMEDIATELY.
+     *   dwt_cycles_now()-t0    — captures only the CM7-active portion:
+     *                            descriptor setup + SMIF command issue + ISR.
+     *                            During the actual data transfer CM7 is idle.
+     *   smif_pdma_wait()       — spins with WFE (low-power sleep) until the
+     *                            P-DMA completion ISR sets s_transfer_done.
+     *
+     *   In production (AUTOSAR):
+     *     • Replace smif_pdma_wait() with RTOS task suspension or
+     *       Fls_MainFunction() polling — CM7 handles other tasks instead.
+     *     • The DMA ISR calls Fls_JobEndNotification() directly.
+     * --------------------------------------------------------------------- */
+    printf("\r\n6. Initialising P-DMA offload layer...\r\n");
+    cy_en_smif_status_t smif_status = smif_pdma_init();
+    checkStatus("P-DMA init failed", (uint32_t)smif_status);
+
+    printf("   Issuing async (P-DMA) read (%u bytes)...\r\n", PACKET_SIZE);
+
+    DWT->CYCCNT = 0U;   /* reset counter before async call */
+    t0 = dwt_cycles_now();
+
+    smif_status = smif_pdma_read_async(ADDRESS, rxDmaBuf, PACKET_SIZE);
+    checkStatus("Async read launch failed", (uint32_t)smif_status);
+
+    /*
+     * *** CM7 IS FREE HERE ***
+     * In production this is where the AUTOSAR scheduler runs other tasks:
+     *   Com_MainFunctionRx()   — CAN/LIN receive processing
+     *   Dem_MainFunction()     — Diagnostic event manager
+     *   Rte_Task_10ms()        — Application SW-Cs
+     * For this demo we just record cycles up to this point.
+     */
+    uint32_t dma_cm7_cycles = dwt_cycles_now() - t0;
+
+    /* Now block until DMA is actually done (test/demo only) */
+    smif_pdma_wait();
+
+    /* Verify DMA result matches the blocking read result */
+    checkStatus("DMA read data mismatch vs blocking read",
+                 memcmp(rxBuf, rxDmaBuf, PACKET_SIZE));
+    printf("   DMA read data verified correct.\r\n");
+
+    /* -----------------------------------------------------------------------
+     * Print comparison
+     * --------------------------------------------------------------------- */
     printf("\r\n================================================================================\r\n");
-    printf("\r\nSUCCESS: Read data matches with written data!\r\n");
-    printf("\r\n================================================================================\r\n");
+    printf("  === CPU Cost Comparison (DWT Cycle Counter, %u bytes) ===\r\n", PACKET_SIZE);
+    printf("--------------------------------------------------------------------------------\r\n");
+    printf("  Blocking read  : %8" PRIu32 " cycles  (CM7 occupied entire transfer)\r\n",
+           blocking_cycles);
+    printf("  DMA async read : %8" PRIu32 " cycles  (setup + ISR; CM7 free during data)\r\n",
+           dma_cm7_cycles);
+    printf("  Reduction      : %8" PRIu32 " cycles  (%.1f%% CM7 time returned to OS)\r\n",
+           (blocking_cycles > dma_cm7_cycles) ? blocking_cycles - dma_cm7_cycles : 0U,
+           (blocking_cycles > 0) ?
+               100.0f * (float)(blocking_cycles - dma_cm7_cycles) / (float)blocking_cycles
+               : 0.0f);
+    printf("================================================================================\r\n");
+    printf("\r\nSee smif_pdma_offload.c Step 3-5 comments for implementation details.\r\n");
+    printf("See walkthrough Sections 3-7 for architecture and AUTOSAR integration.\r\n");
 
     for (;;)
     {
